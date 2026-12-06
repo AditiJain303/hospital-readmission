@@ -29,3 +29,10 @@ backups/
 *.log
 .DS_Store
 Thumbs.db
+.env
+.env.*
+readmission_v2.sql
+readmission_cloud.sql
+initial_credentials.txt
+__pycache__/
+.DS_Store
