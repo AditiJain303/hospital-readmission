@@ -23,7 +23,7 @@ backups/
 *.bak
 
 # Dataset - exclude until verified
-diabetic_data.csv
+#diabetic_data.csv
 
 # Temporary files
 *.log
