@@ -1,0 +1,82 @@
+/* ---- Header band: light surface so the logo keeps its true colours ---- */
+.app-header { background: var(--surface); color: var(--ink-900); border-bottom: 1px solid var(--line); }
+.app-header__inner {
+  max-width: var(--content-max); margin: 0 auto; height: var(--header-h);
+  display: flex; align-items: center; gap: var(--s-5); padding: 0 var(--s-5);
+}
+.app-header__spacer { flex: 1; }
+
+/* ---- Brand lockup: mark | VITA HOSPITALS / Care Bridge / Life comes first. ---- */
+.brand { display: flex; align-items: center; gap: 14px; color: var(--brand-blue); text-decoration: none; }
+a.brand:hover .brand__name { color: var(--navy-900); }
+.brand__mark { width: 46px; height: 46px; display: block; flex: none; object-fit: contain; }
+.brand__rule { width: 1.5px; align-self: stretch; margin: 14px 0; background: var(--teal-600); opacity: .55; }
+.brand__text { display: grid; gap: 1px; line-height: 1; }
+.brand__parent { font: 600 10.5px/1 var(--font-ui); letter-spacing: 2.4px; color: var(--teal-600); text-transform: uppercase; }
+.brand__parent b { font-weight: 700; color: var(--brand-blue); letter-spacing: 2px; margin-right: 1px; }
+.brand__name { font: 700 24px/1.05 var(--font-head); color: var(--brand-blue); letter-spacing: -0.2px; transition: color .15s; }
+.brand__tagline { font: italic 500 12px/1.2 var(--font-ui); color: #3F6F6B; letter-spacing: .2px; margin-top: 2px; }
+.app-header .brand:focus-visible { border-radius: var(--radius); }
+
+/* ---- Workspace navigation: deep brand band under the header ---- */
+.app-tabs { background: var(--navy-900); }
+.app-tabs__inner { max-width: var(--content-max); margin: 0 auto; padding: 0 var(--s-5); display: flex; gap: var(--s-1); overflow-x: auto; }
+.app-tabs a {
+  display: inline-flex; align-items: center; height: 48px; padding: 0 var(--s-4);
+  color: rgba(255, 255, 255, .78); text-decoration: none; font-weight: 500; font-size: var(--fs-14); letter-spacing: .1px;
+  border-bottom: 3px solid transparent; white-space: nowrap; transition: color .15s, border-color .15s;
+}
+.app-tabs a:hover { color: #fff; border-bottom-color: rgba(255, 255, 255, .25); }
+.app-tabs a[aria-current="page"] { color: #fff; border-bottom-color: #7DD3C5; }
+.app-tabs a:focus-visible { box-shadow: inset 0 0 0 2px #fff; border-radius: 0; }
+
+/* ---- Content ---- */
+.page { max-width: var(--content-max); margin: 0 auto; padding: var(--s-7) var(--s-5) var(--s-9); }
+.page-head { display: flex; align-items: flex-end; gap: var(--s-5); margin-bottom: var(--s-5); }
+.page-head__text { flex: 1; min-width: 0; }
+/* signature underline: teal rule with a short warm tip */
+.page-head__text h1::after {
+  content: ""; display: block; width: 44px; height: 3px; margin-top: 12px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--teal-600) 0 72%, transparent 72% 80%, var(--accent) 80%);
+}
+.page-head__text p { margin-top: var(--s-3); color: var(--ink-600); max-width: 72ch; }
+.page-head__actions { display: flex; gap: var(--s-2); align-items: center; }
+
+.band { background: var(--teal-100); border-radius: var(--radius); padding: var(--s-4) var(--s-5); border: 1px solid #CDE8E2; }
+.band--full { border-radius: 0; margin: 0 calc(-1 * var(--s-5)); padding-left: var(--s-5); padding-right: var(--s-5); }
+
+.section { margin-top: var(--s-7); }
+.section > h2, .section-head h2 { font-size: 19px; font-weight: 600; }
+.section-head { display: flex; align-items: baseline; gap: var(--s-4); margin-bottom: var(--s-3); }
+.section-head p { color: var(--ink-600); font-size: var(--fs-14); }
+.section-head .spacer { flex: 1; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-5); }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s-5); }
+.grid-aside { display: grid; grid-template-columns: 300px 1fr; gap: var(--s-5); align-items: start; }
+
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.panel--pad { padding: var(--s-5); }
+
+.app-footer {
+  max-width: var(--content-max); margin: 0 auto; padding: var(--s-4) var(--s-5) var(--s-6);
+  color: var(--ink-600); font-size: var(--fs-13); display: flex; align-items: center; gap: var(--s-2);
+  border-top: 1px solid var(--line);
+}
+.app-footer::before {
+  content: ""; width: 18px; height: 18px; flex: none;
+  background: url("../assets/logo-mark.png") center / contain no-repeat;
+}
+
+@media (max-width: 1023px) {
+  .grid-2, .grid-3, .grid-aside { grid-template-columns: 1fr; }
+  .page-head { flex-direction: column; align-items: flex-start; }
+  .page { padding: var(--s-5) var(--s-4) var(--s-8); }
+  .app-tabs__inner, .app-header__inner { padding: 0 var(--s-4); }
+}
+@media (max-width: 720px) {
+  :root { --header-h: 68px; }
+  .brand__mark { width: 38px; height: 38px; }
+  .brand__name { font-size: 20px; }
+  .brand__tagline, .brand__rule { display: none; }
+}

@@ -1,0 +1,1 @@
+{"model_version":"rf-v1","roc_auc":0.66,"threshold":0.37,"tier_cutoffs":{"medium":0.37,"high":0.5521157039127801},"overall_recall":0.6783,"n_test":19800,"sim_today":"2026-11-27","first_date":"2026-09-23"}

@@ -1,0 +1,13 @@
+scikit-learn==1.7.2   # must match the version the model was saved with
+pandas==2.3.3
+numpy
+joblib
+fastapi
+uvicorn
+sqlalchemy>=2.0
+pymysql
+cryptography          # needed by pymysql to log in to MySQL 8
+python-dotenv
+argon2-cffi           # password hashing for staff authentication (Milestone A)
+pytest
+httpx
