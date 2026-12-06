@@ -55,3 +55,46 @@ export function confirmDialog({ title, body, confirmLabel = "Confirm", cancelLab
     d.querySelector('[value="ok"]').focus();
   });
 }
+
+/**
+ * Confirmation with one required-or-optional choice (a <select>). Resolves to
+ * { ok: true, value } or { ok: false }. `optionsHtml` is pre-escaped <option>/<optgroup> markup.
+ */
+export function confirmWithChoice({ title, body, label, optionsHtml, hint = "", required = false,
+  requiredText = "Choose an option.", confirmLabel = "Confirm", cancelLabel = "Cancel" }) {
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.className = "dialog";
+    d.setAttribute("aria-labelledby", "dlgc-title");
+    d.innerHTML = `<form method="dialog">
+      <div class="dialog__body"><h2 id="dlgc-title">${esc(title)}</h2><p>${esc(body)}</p>
+        <div class="field" style="margin-top:12px"><label for="dlgc-choice">${esc(label)}</label>
+          <select id="dlgc-choice" class="select" aria-describedby="dlgc-err">${optionsHtml}</select>
+          ${hint ? `<span class="small muted">${esc(hint)}</span>` : ""}
+          <span class="field-error" id="dlgc-err" aria-live="polite"></span></div>
+      </div>
+      <div class="dialog__actions">
+        <button class="btn" value="cancel">${esc(cancelLabel)}</button>
+        <button class="btn btn--primary" value="ok">${esc(confirmLabel)}</button>
+      </div></form>`;
+    document.body.appendChild(d);
+    const opener = document.activeElement;
+    const sel = d.querySelector("#dlgc-choice");
+    d.querySelector('[value="ok"]').addEventListener("click", (e) => {
+      if (required && !sel.value) {
+        e.preventDefault();
+        d.querySelector("#dlgc-err").textContent = requiredText;
+        sel.focus();
+      }
+    });
+    sel.addEventListener("change", () => { d.querySelector("#dlgc-err").textContent = ""; });
+    d.addEventListener("close", () => {
+      const ok = d.returnValue === "ok";
+      resolve(ok ? { ok, value: sel.value } : { ok: false });
+      d.remove();
+      opener?.focus?.();
+    });
+    d.showModal();
+    sel.focus();
+  });
+}

@@ -26,11 +26,14 @@ function groupOf(f, now, today) {
 }
 
 export async function render(main) {
+  const coordinator = state.account?.role === "Care Coordinator";
   main.innerHTML = `
     <header class="page-head">
       <div class="page-head__text">
         <h1>My follow-ups</h1>
-        <p>Follow-ups assigned to you, grouped by what needs doing next. Open a row to log an outcome.</p>
+        <p>${coordinator
+          ? "Follow-ups assigned to you and the ones you delegated to nurses, grouped by what needs doing next. Open a row to see the patient, the nurse's progress and the contact history."
+          : "Follow-ups assigned to you, grouped by what needs doing next. Open a row to log an outcome."}</p>
       </div>
     </header>
     <div data-gate></div>`;
@@ -43,7 +46,7 @@ export async function render(main) {
 
   const admin = state.isAdmin;
   const mine = state.staffId;
-  if (!mine && !admin) {
+  if (!mine && !admin && !coordinator) {
     emptyState(gate, "No Personnel ID linked to your account",
       "Follow-ups are assigned to a Personnel ID. Ask an administrator to link one to your account.");
     return;
@@ -56,7 +59,14 @@ export async function render(main) {
         <select id="fu-who" class="select" style="width:300px"></select>
         <span class="small muted">Administrators can view anyone's list.</span></div>` :
         `<div class="field"><span class="field-label">Signed in as</span>
-          <strong>${esc(state.account.full_name)} · ${esc(mine)}</strong></div>`}
+          <strong>${esc(state.account.full_name)}${mine ? ` · ${esc(mine)}` : ""}</strong></div>`}
+      ${coordinator ? `<div class="field"><label for="fu-scope">Show</label>
+        <select id="fu-scope" class="select" style="width:240px">
+          <option value="">All my follow-ups</option>
+          ${mine ? '<option value="mine">Assigned to me</option>' : ""}
+          <option value="delegated">Delegated to nurses</option></select></div>
+      <div class="field"><label for="fu-nurse">Assigned nurse</label>
+        <select id="fu-nurse" class="select" style="width:260px"><option value="">Any nurse</option></select></div>` : ""}
       <div class="field"><label for="fu-sort">Sort by due time</label>
         <select id="fu-sort" class="select" style="width:180px"><option value="asc">Earliest first</option><option value="desc">Latest first</option></select></div>
     </div>
@@ -64,6 +74,7 @@ export async function render(main) {
     <div class="section table-wrap"><div data-state></div><div data-table></div></div>`;
   const $ = (s) => main.querySelector(s);
   const who = $("#fu-who");
+  const scopeSel = $("#fu-scope"), nurseSel = $("#fu-nurse");
 
   async function load() {
     const stateEl = $("[data-state]"), tableEl = $("[data-table]");
@@ -77,11 +88,19 @@ export async function render(main) {
           `<option value="">Everyone</option>` +
           staff.filter((s) => s.role && s.id !== mine).map((s) => `<option value="${esc(s.id)}">${esc(s.name)} · ${esc(s.role)}</option>`).join("");
       }
-      rows = await api.followups(who ? { assigned_to: who.value || undefined } : {});
+      if (nurseSel && nurseSel.options.length === 1) {
+        // Nurses this coordinator can delegate to (active accounts), from the API.
+        const nurses = (await api.followupAssignees()).filter((p) => !p.self);
+        nurseSel.insertAdjacentHTML("beforeend", nurses.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}${p.role ? ` · ${esc(p.role)}` : ""}</option>`).join(""));
+      }
+      // The API limits every list to what this account may see; these only narrow it.
+      rows = await api.followups(who ? { assigned_to: who.value || undefined }
+        : coordinator ? { scope: scopeSel.value || undefined, assigned_to: nurseSel.value || undefined } : {});
     } catch (err) { tableEl.hidden = true; errorState(stateEl, err, load); return; }
     const now = nowIso(), today = todayIso();
     rows = rows.map((r) => ({ ...r, group: groupOf(r, now, today),
-      assigned_name: staff.find((s) => s.id === r.assigned_to)?.name || "Unassigned" }));
+      assigned_name: r.assigned_to && r.assigned_to === mine ? "Me"
+        : staff.find((s) => s.id === r.assigned_to)?.name || "Unassigned" }));
     const count = (g) => rows.filter((r) => r.group === g).length;
     $("[data-stats]").innerHTML = statStrip([
       { label: "Open", value: num(rows.filter((r) => r.status !== "done").length), context: "Assigned or in progress" },
@@ -91,7 +110,8 @@ export async function render(main) {
     ]);
     if (!rows.length) {
       tableEl.hidden = true;
-      emptyState(stateEl, "No follow-ups assigned", "When a coordinator assigns you a follow-up from the General worklist, it appears here.");
+      if (coordinator) emptyState(stateEl, "No follow-ups to show", "Follow-ups you create on the General worklist, for yourself or a nurse, appear here so you can track them.");
+      else emptyState(stateEl, "No follow-ups assigned", "When a coordinator assigns you a follow-up from the General worklist, it appears here.");
       return;
     }
     stateEl.innerHTML = ""; tableEl.hidden = false;
@@ -114,7 +134,7 @@ export async function render(main) {
       });
       keyboardRows(table, (d) => openDrawer({
         label: `Patient · encounter ${d.encounter_id}`, fullPageHref: `#/coordinator/patient/${d.encounter_id}`,
-        render: (body) => renderPatient(body, d.encounter_id, { onChange: load }),
+        render: (body) => renderPatient(body, d.encounter_id),   // its changes emit "followups" -> load()
       }));
     } else {
       await table.replaceData(rows);
@@ -122,8 +142,11 @@ export async function render(main) {
     }
   }
   who?.addEventListener("change", load);
+  scopeSel?.addEventListener("change", load);
+  nurseSel?.addEventListener("change", load);
   $("#fu-sort").addEventListener("change", (e) => table?.setSort("due_at", e.target.value));
-  const off = on((topic) => { if (topic === "data") load(); });
+  // Refresh after changes made anywhere (worklist bulk action, patient drawer, other pages).
+  const off = on((topic) => { if (topic === "data" || topic === "followups") load(); });
   await load();
   return () => { off(); table?.destroy(); };
 }

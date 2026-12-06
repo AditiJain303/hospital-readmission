@@ -14,15 +14,18 @@ const GLU = { ">300": "Above 300 mg/dL", ">200": "200–300 mg/dL", Norm: "Norma
 let staffCache = null;
 // Staff names are for clinical personnel only (the API returns 403 to anyone else).
 const getStaff = async () => (CLINICAL_ROLES.includes(state.account?.role) ? (staffCache ||= await api.staff()) : []);
+// Who the signed-in person may assign follow-ups to. The API decides (per role, active accounts
+// only), so it is fetched fresh rather than cached.
+const getAssignees = () => (CLINICAL_ROLES.includes(state.account?.role) ? api.followupAssignees() : Promise.resolve([]));
 
 /** Renders the patient panel into `el`. Used by the drawer and the full page. */
 export async function renderPatient(el, id, { readOnly = false, onChange, onDeleted } = {}) {
   if (!requireSignIn(el, state.account, { title: "Sign in to view this patient",
     intro: "Patient details are only shown to signed-in personnel." })) return;
   skeleton(el, 10, 3);
-  let enc, staff, history;
+  let enc, staff, history, assignees;
   try {
-    [enc, staff] = await Promise.all([api.encounter(id), getStaff()]);
+    [enc, staff, assignees] = await Promise.all([api.encounter(id), getStaff(), getAssignees()]);
     history = await api.patient(enc.patient_id).catch(() => ({ encounters: [] }));
   } catch (err) {
     errorState(el, err, () => renderPatient(el, id, { readOnly, onChange, onDeleted }));
@@ -125,7 +128,7 @@ export async function renderPatient(el, id, { readOnly = false, onChange, onDele
   // Contact details (name, phone) are clinical-only; analysts get the de-identified record.
   if (CLINICAL_ROLES.includes(state.account?.role)) renderPhone(el.querySelector("[data-phone]"), enc.patient_id);
   if (readOnly || !perms.can_create_followup && !enc.followup) renderReadOnlyFollowup(box, enc, staffName);
-  else renderFollowupBox(box, enc, staff, staffName, onChange);
+  else renderFollowupBox(box, enc, staff, staffName, onChange, assignees);
   renderDangerZone(el.querySelector("[data-danger]"), enc, history, { onDeleted, reload: () => renderPatient(el, id, { readOnly, onChange, onDeleted }) });
   icons();
 }
@@ -214,18 +217,41 @@ function eventsList(fu, staffName) {
       <div><b>${esc(e.event_type)}</b>${e.note ? ` · ${esc(e.note)}` : ""}<div class="small muted">${esc(staffName(e.staff_id))}</div></div></li>`).join("")}</ol>`;
 }
 
-function renderFollowupBox(box, enc, staff, staffName, onChange) {
+const personLabel = (p) => `${esc(p.name)}${p.role ? ` · ${esc(p.role)}` : ""}${p.self ? " (you)" : ""}`;
+
+function renderFollowupBox(box, enc, staff, staffName, onChange, assignees = []) {
   const fu = enc.followup;
   const suggestion = SUGGESTED_ACTIONS[enc.tier];
+  const rerender = () => renderFollowupBox(box, enc, staff, staffName, onChange, assignees);
+  const staffLabel = (sid) => {
+    const s = staff.find((x) => x.id === sid);
+    return s ? personLabel({ ...s, self: sid === state.staffId }) : "Unassigned";
+  };
 
   const perms = enc.permissions || {};
+  const isCoordinator = state.account?.role === "Care Coordinator";
   if (!fu) {
-    const assignable = perms.can_assign_others ? staff.filter((s) => s.role)
-      : staff.filter((s) => s.id === state.staffId);
-    if (!assignable.length && !perms.can_assign_others) {
+    // The API returns only the people this account may assign to (see /api/followups/assignees).
+    const others = assignees.filter((p) => !p.self), me = assignees.filter((p) => p.self);
+    if (!assignees.length && !perms.can_assign_others) {
       box.innerHTML = `<section class="fu-box"><div class="fu-box__head"><h3>Follow-up</h3>${statusBadge(null)}</div>
         <div class="fu-box__body"><p class="small muted">Your account has no Personnel ID, so you can't take on follow-ups. Ask an administrator to link one.</p></div></section>`;
       return;
+    }
+    let options, hint;
+    if (isCoordinator) {          // delegate to a nurse (explicit choice), or take it yourself
+      options = `<option value="">Choose a nurse…</option>`
+        + (others.length ? `<optgroup label="Nurses">${others.map((p) => `<option value="${esc(p.id)}">${personLabel(p)}</option>`).join("")}</optgroup>` : "")
+        + (me.length ? `<optgroup label="Yourself">${me.map((p) => `<option value="${esc(p.id)}">${personLabel(p)}</option>`).join("")}</optgroup>` : "");
+      hint = others.length ? "Choose the nurse who will carry out this intervention and record its outcome. Only nurses with an active, verified account are listed."
+        : "No nurse has an active, verified account right now, so you can only assign this to yourself. Ask an administrator to activate nurse accounts.";
+    } else if (perms.can_assign_others) {     // administrator: anyone on the staff list, as before
+      options = (!state.staffId ? '<option value="">Unassigned</option>' : "")
+        + assignees.map((p) => `<option value="${esc(p.id)}"${p.self ? " selected" : ""}>${personLabel(p)}</option>`).join("");
+      hint = "";
+    } else {                                   // nurse: always themselves
+      options = me.map((p) => `<option value="${esc(p.id)}" selected>${personLabel(p)}</option>`).join("");
+      hint = "Follow-ups you create are assigned to you. A care coordinator or administrator can assign them to other people.";
     }
     box.innerHTML = `
       <section class="fu-box" aria-labelledby="fu-h">
@@ -236,8 +262,9 @@ function renderFollowupBox(box, enc, staff, staffName, onChange) {
             <div class="field"><label for="fu-action">Action type</label>
               <select id="fu-action" class="select">${ACTION_TYPES.map((t) => `<option${t === suggestion ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></div>
             <div class="field"><label for="fu-staff">Assign to</label>
-              <select id="fu-staff" class="select"${perms.can_assign_others ? "" : " disabled"}>${perms.can_assign_others && !state.staffId ? '<option value="">Unassigned</option>' : ""}${assignable.map((s) => `<option value="${s.id}"${s.id === state.staffId ? " selected" : ""}>${esc(s.name)} · ${esc(s.role)}</option>`).join("")}</select>
-              ${perms.can_assign_others ? "" : '<span class="small muted">Follow-ups you create are assigned to you. Only an administrator can assign them to other people.</span>'}</div>
+              <select id="fu-staff" class="select" aria-describedby="fu-staff-err"${perms.can_assign_others ? "" : " disabled"}>${options}</select>
+              ${hint ? `<span class="small muted">${esc(hint)}</span>` : ""}
+              <span class="field-error" id="fu-staff-err" aria-live="polite"></span></div>
           </div>
           <div class="field" data-reason hidden>
             <label for="fu-reason">Reason for change (required)</label>
@@ -249,12 +276,20 @@ function renderFollowupBox(box, enc, staff, staffName, onChange) {
       </section>`;
     const form = box.querySelector("form");
     const action = form.querySelector("#fu-action");
+    const who = form.querySelector("#fu-staff");
+    const whoErr = form.querySelector("#fu-staff-err");
     const reasonWrap = form.querySelector("[data-reason]");
     const reason = form.querySelector("#fu-reason");
     const err = form.querySelector("#fu-reason-err");
     action.addEventListener("change", () => { reasonWrap.hidden = action.value === suggestion; err.textContent = ""; });
+    who.addEventListener("change", () => { whoErr.textContent = ""; });
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (isCoordinator && !who.value) {
+        whoErr.textContent = "Choose who will carry out this follow-up.";
+        who.focus();
+        return;
+      }
       const changed = action.value !== suggestion;
       if (changed && reason.value.trim().length < 3) {
         err.textContent = "Give a short reason for choosing a different action.";
@@ -266,42 +301,73 @@ function renderFollowupBox(box, enc, staff, staffName, onChange) {
       try {
         enc.followup = await api.createFollowup({
           prediction_id: enc.prediction_id, action_type: action.value,
-          assigned_to: form.querySelector("#fu-staff").value || undefined, override_reason: changed ? reason.value.trim() : undefined,
+          assigned_to: who.value || undefined, override_reason: changed ? reason.value.trim() : undefined,
         });
-        toast(`Follow-up created for encounter ${enc.encounter_id}.`);
+        const to = assignees.find((p) => p.id === enc.followup.assigned_to);
+        toast(to && !to.self ? `Follow-up for encounter ${enc.encounter_id} assigned to ${to.name}.` : `Follow-up created for encounter ${enc.encounter_id}.`);
+        // Refresh permissions (reassign / log outcome) for the new follow-up from the API.
+        enc.permissions = (await api.encounter(enc.encounter_id).catch(() => null))?.permissions || enc.permissions;
         onChange?.(enc.followup);
         emit("followups");
-        renderFollowupBox(box, enc, staff, staffName, onChange);
+        rerender();
         box.querySelector("h3")?.focus?.();
       } catch (ex) {
         btn.disabled = false;
-        err.textContent = ex.message;
-        reasonWrap.hidden = false;
+        if (ex.status === 403 || /assign|nurse|staff/i.test(ex.message)) whoErr.textContent = ex.message;
+        else { err.textContent = ex.message; reasonWrap.hidden = false; }
       }
     });
     return;
   }
 
   if (fu.restricted) { renderReadOnlyFollowup(box, enc, staffName); return; }
-  const done = fu.status === "done" || !perms.can_log_followup;
+  const open = fu.status !== "done";
+  const canLog = open && perms.can_log_followup;
+  const reassignTo = assignees.filter((p) => p.id !== fu.assigned_to);
+  const canReassign = open && perms.can_reassign && reassignTo.length > 0;
   box.innerHTML = `
     <section class="fu-box" aria-labelledby="fu-h">
       <div class="fu-box__head"><h3 id="fu-h" tabindex="-1">Follow-up</h3>${statusBadge(fu)}</div>
       <div class="fu-box__body">
         <dl class="facts" style="grid-template-columns:1fr">
           <div><dt>Action</dt><dd>${esc(fu.action_type)}</dd></div>
-          <div><dt>Assigned to</dt><dd>${esc(staffName(fu.assigned_to))}</dd></div>
+          <div><dt>Assigned to</dt><dd>${staffLabel(fu.assigned_to)}</dd></div>
+          <div><dt>Status</dt><dd>${esc(followupStatusLabel(fu))}${open ? "" : " · no further outcomes can be logged"}</dd></div>
           <div><dt>Due</dt><dd>${dateTime(fu.due_at)}</dd></div>
           ${fu.override_reason ? `<div><dt>Reason for change</dt><dd>${esc(fu.override_reason)}</dd></div>` : ""}
         </dl>
-        ${fu.status !== "done" && !perms.can_log_followup ? `<p class="small muted">Only ${esc(staffName(fu.assigned_to))} can log outcomes for this follow-up.</p>` : ""}
-        ${done ? "" : `
+        ${open && !perms.can_log_followup ? `<p class="small muted">${perms.can_reassign
+          ? `${esc(staffName(fu.assigned_to))} carries out this follow-up and records its outcomes. Their contact attempts, notes and status appear in the history below.`
+          : `Only ${esc(staffName(fu.assigned_to))} can log outcomes for this follow-up.`}</p>` : ""}
+        ${canReassign ? `
+        <div class="fu-row" data-reassign>
+          <div class="field"><label for="fu-reassign">Reassign to</label>
+            <select id="fu-reassign" class="select" aria-describedby="fu-reassign-err"><option value="">Choose a nurse…</option>${reassignTo.map((p) => `<option value="${esc(p.id)}">${personLabel(p)}</option>`).join("")}</select>
+            <span class="field-error" id="fu-reassign-err" aria-live="polite"></span></div>
+          <div class="field" style="align-self:end"><button class="btn btn--sm" type="button" data-reassign-btn>Reassign</button></div>
+        </div>` : ""}
+        ${canLog ? `
         <div class="field"><label for="ev-note">Log an outcome <span class="muted">(note optional)</span></label>
           <textarea id="ev-note" class="textarea" rows="2" placeholder="For example: spoke to daughter, booked GP review for Tuesday"></textarea></div>
-        <div class="outcomes" role="group" aria-label="Outcome">${OUTCOME_EVENTS.map((t) => `<button class="btn btn--sm" type="button" data-ev="${esc(t)}">${esc(t)}</button>`).join("")}</div>`}
+        <div class="outcomes" role="group" aria-label="Outcome">${OUTCOME_EVENTS.map((t) => `<button class="btn btn--sm" type="button" data-ev="${esc(t)}">${esc(t)}</button>`).join("")}</div>
+        <p class="caption">Logging records what you did; the app does not contact the patient for you. “Closed” completes the follow-up.</p>` : ""}
         <div><div class="field-label" style="margin-bottom:4px">History</div>${eventsList(fu, staffName)}</div>
       </div>
     </section>`;
+  box.querySelector("[data-reassign-btn]")?.addEventListener("click", async (e) => {
+    const sel = box.querySelector("#fu-reassign"), rErr = box.querySelector("#fu-reassign-err");
+    if (!sel.value) { rErr.textContent = "Choose who should carry out this follow-up."; sel.focus(); return; }
+    e.target.disabled = true;
+    try {
+      enc.followup = await api.updateFollowup(fu.id, { assigned_to: sel.value });
+      toast(`Follow-up reassigned to ${staffName(enc.followup.assigned_to)}.`);
+      enc.permissions = (await api.encounter(enc.encounter_id).catch(() => null))?.permissions || enc.permissions;
+      onChange?.(enc.followup);
+      emit("followups");
+      rerender();
+      box.querySelector("h3")?.focus();
+    } catch (ex) { rErr.textContent = ex.message; e.target.disabled = false; }
+  });
   box.querySelectorAll("[data-ev]").forEach((b) => b.addEventListener("click", async () => {
     const type = b.dataset.ev;
     box.querySelectorAll("[data-ev]").forEach((x) => { x.disabled = true; });
@@ -310,10 +376,11 @@ function renderFollowupBox(box, enc, staff, staffName, onChange) {
       const status = type === "Closed" ? "done" : "in_progress";
       if (next.status !== status) next = await api.updateFollowup(fu.id, { status });
       enc.followup = next;
+      if (next.status === "done") enc.permissions = { ...perms, can_log_followup: false, can_reassign: perms.can_reassign && state.isAdmin };
       toast(`Logged "${type}" for encounter ${enc.encounter_id}.`);
       onChange?.(next);
       emit("followups");
-      renderFollowupBox(box, enc, staff, staffName, onChange);
+      rerender();
       box.querySelector("h3")?.focus();
     } catch (ex) {
       toast(ex.message);

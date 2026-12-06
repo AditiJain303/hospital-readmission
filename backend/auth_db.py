@@ -21,9 +21,14 @@ ROLES = ("Administrator", "Nurse", "Care Coordinator", "Quality Improvement Anal
 ACCOUNT_STATUSES = ("pending", "active", "suspended", "inactive")
 
 CLINICAL_ROLES = ("Administrator", "Nurse", "Care Coordinator")
-# May assign or reassign follow-ups to other people. Care Coordinators (and Nurses) can only
-# take follow-ups for themselves and manage the ones assigned to them.
-COORDINATING_ROLES = ("Administrator",)
+# May assign follow-ups to other people. The scope differs per role and is enforced in
+# backend/main.py: an Administrator may assign/reassign any follow-up to anyone on the staff list;
+# a Care Coordinator may delegate to eligible nurses (DELEGATE_TO_ROLES) and reassign only the
+# open follow-ups they created. Nurses can only take follow-ups for themselves.
+COORDINATING_ROLES = ("Administrator", "Care Coordinator")
+# Account roles (staff_accounts.role, NOT the staff.role job title) a Care Coordinator may
+# delegate follow-ups to. The assignee also needs an active, verified account.
+DELEGATE_TO_ROLES = ("Nurse",)
 
 # Personnel accounts. staff_id links an account to staff.staff_id (the follow-up
 # assignee identity, a.k.a. the Personnel ID). FK added by migrate.py.

@@ -6,7 +6,7 @@ import { esc, num, ageLabel, sexLabel, dateLong } from "../../format.js";
 import { tierBadge, riskCell } from "../../components/tierBadge.js";
 import { statStrip } from "../../components/statBlock.js";
 import { skeleton, errorState, emptyState, toast, icons } from "../../components/states.js";
-import { confirmDialog } from "../../components/dialog.js";
+import { confirmDialog, confirmWithChoice } from "../../components/dialog.js";
 import { openDrawer, closeDrawer } from "../../components/drawer.js";
 import { makeTable, numCol, htmlCol, keyboardRows } from "../../table.js";
 import { renderPatient } from "./patient.js";
@@ -225,17 +225,41 @@ export async function render(main) {
     });
   }
 
+  // Who the bulk follow-ups go to. Care Coordinators pick a nurse (or themselves) explicitly;
+  // administrators may pick anyone (default: themselves, or unassigned); nurses take them themselves.
+  async function chooseBulkAssignee(n) {
+    const intro = `Each of the ${n} patients above the capacity line without a follow-up gets the suggested action for their tier. Patients who already have a follow-up are skipped. You can change any of them afterwards.`;
+    if (!state.canAssignOthers) {
+      const ok = await confirmDialog({ title: `Assign suggested actions to ${n} patients?`,
+        body: `${intro} They are assigned to you (${state.staffId}).`, confirmLabel: `Assign ${n} follow-ups` });
+      return ok ? { ok, value: state.staffId } : { ok: false };
+    }
+    let people;
+    try { people = await api.followupAssignees(); } catch (ex) { toast(ex.message); return { ok: false }; }
+    const label = (p) => `${esc(p.name)}${p.role ? ` · ${esc(p.role)}` : ""}${p.self ? " (you)" : ""}`;
+    const opt = (p, sel) => `<option value="${esc(p.id)}"${sel ? " selected" : ""}>${label(p)}</option>`;
+    const coordinator = state.account?.role === "Care Coordinator";
+    const others = people.filter((p) => !p.self), me = people.filter((p) => p.self);
+    const optionsHtml = coordinator
+      ? `<option value="">Choose a nurse…</option>`
+        + (others.length ? `<optgroup label="Nurses">${others.map((p) => opt(p)).join("")}</optgroup>` : "")
+        + (me.length ? `<optgroup label="Yourself">${me.map((p) => opt(p)).join("")}</optgroup>` : "")
+      : `<option value=""${state.staffId ? "" : " selected"}>Leave unassigned</option>` + people.map((p) => opt(p, p.self)).join("");
+    return confirmWithChoice({
+      title: `Assign suggested actions to ${n} patients?`, body: intro, label: "Assign all of them to",
+      optionsHtml, required: coordinator, requiredText: "Choose who will carry out these follow-ups.",
+      hint: coordinator ? "Only nurses with an active, verified account are listed." : "",
+      confirmLabel: `Assign ${n} follow-ups`,
+    });
+  }
+
   async function bulkAssign() {
     const targets = data.all.filter((r) => r.rank <= state.capacity && !r.followup_id);
     if (!targets.length) return;
-    const ok = await confirmDialog({
-      title: `Assign suggested actions to ${targets.length} patients?`,
-      body: `Each patient above the capacity line without a follow-up gets the suggested action for their tier${state.staffId ? ` and is assigned to you (${state.staffId})` : " and is left unassigned"}. Patients who already have a follow-up are skipped. You can change any of them afterwards.`,
-      confirmLabel: `Assign ${targets.length} follow-ups`,
-    });
-    if (!ok) return;
+    const choice = await chooseBulkAssignee(targets.length);
+    if (!choice.ok) return;
     const res = await Promise.allSettled(targets.map((r) => api.createFollowup({
-      prediction_id: r.prediction_id, action_type: SUGGESTED_ACTIONS[r.tier], assigned_to: state.staffId || undefined,
+      prediction_id: r.prediction_id, action_type: SUGGESTED_ACTIONS[r.tier], assigned_to: choice.value || undefined,
     })));
     const okN = res.filter((r) => r.status === "fulfilled").length;
     const firstErr = res.find((r) => r.status === "rejected")?.reason?.message;

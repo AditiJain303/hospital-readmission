@@ -53,8 +53,8 @@ Tests (they use the real database and remove everything they create):
 
 | Role | Can do |
 | --- | --- |
-| Care Coordinator | General worklist, register patients, take follow-ups for themselves, own follow-ups, delete records they registered |
-| Nurse | General worklist, register patients, take follow-ups for themselves, own follow-ups, delete records they registered |
+| Care Coordinator | General worklist, register patients, create follow-ups and assign them to an active, verified Nurse account (or themselves), reassign open follow-ups they created, monitor the follow-ups they delegated (status, notes, history), own follow-ups, delete records they registered |
+| Nurse | General worklist, register patients, take follow-ups for themselves, work the follow-ups assigned to them (log contact attempts/outcomes, notes, status, close), delete records they registered |
 | Quality Improvement Analyst | Analytics, read-only patient panels |
 | Administrator (extra role, never a required step) | Everything above, plus: personnel/roles/assignments (no credentials), set passwords, see anyone's follow-ups, delete any record, review and restore deleted records, audit log |
 
@@ -63,12 +63,22 @@ Unverified, suspended or inactive accounts cannot sign in.
 
 **General worklist vs My follow-ups.** The worklist (`GET /api/worklist`) shows every eligible
 (scored, not deleted) discharge for a day to any signed-in clinical user, whoever it is assigned
-to. My follow-ups (`GET /api/followups`) only ever returns follow-ups assigned to the caller's
-Personnel ID; a non-admin asking for someone else's gets 403. Another person's follow-up appears
-in patient panels only as "assigned to X" with no notes or history. Only the assignee (or an
-admin) can log outcomes or update a follow-up. Only an administrator can assign a follow-up to
-someone else or reassign it; a coordinator who tries (even by editing the request) gets 403 and an
-`access.denied` audit entry.
+to. My follow-ups (`GET /api/followups`) is limited in the SQL query: a Nurse gets only the
+follow-ups assigned to their Personnel ID (asking for someone else's gets 403); a Care Coordinator
+gets the ones assigned to them plus the ones they created (`?scope=mine|delegated`, `?assigned_to=`
+narrow that); an administrator gets everyone's. Another person's follow-up appears in patient
+panels only as "assigned to X" with no notes or history.
+
+**Delegation (Care Coordinator → Nurse).** `GET /api/followups/assignees` lists who the caller may
+assign to (name, job title, access role only). A Care Coordinator may assign to themselves or to a
+person whose *account* role (`staff_accounts.role`, not the `staff.role` job title) is Nurse with an
+active, verified account; an administrator to anyone on the staff list; a nurse only to themselves.
+`PATCH /api/followups/{id}` is field-level: the assignee changes status/outcome fields; the
+coordinator who created an open follow-up changes `assigned_to`/`due_at` only; administrators
+change anything. Only the assignee (or an admin) logs outcomes (`POST .../events`), so a
+coordinator never records contact on a nurse's behalf. Closed follow-ups accept no more outcomes
+and only an administrator can reopen them (409 otherwise). Refused assignments get 403 and an
+`access.denied` audit entry; reassignments are audited with from/to.
 
 ## Registration and scoring
 

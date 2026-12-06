@@ -9,8 +9,9 @@ Access model (enforced here):
   de-identified missed-readmission list that was already public), /health, /api/calendar.
 * Signed-in clinical staff (Administrator, Care Coordinator, Nurse): General Worklist,
   registration, follow-ups. Analysts: read-only patient panels.
-* My Follow-ups: only the follow-ups assigned to the signed-in person. Administrators
-  may look at anyone's. Follow-up notes/history of other people are never returned.
+* Follow-ups: Nurses see the follow-ups assigned to them. Care Coordinators see the ones assigned
+  to them plus the ones they created (delegated to a nurse). Administrators see everyone's.
+  Notes/history are only returned to the assignee, the creator and administrators.
 """
 import json
 import math
@@ -25,10 +26,10 @@ from pydantic import BaseModel
 from sqlalchemy import bindparam, text
 
 from . import audit, clock, errors, records
-from .auth_db import CLINICAL_ROLES
+from .auth_db import CLINICAL_ROLES, DELEGATE_TO_ROLES
 from .db import MEDICATION_DB_COLS, engine
-from .deps import (client_ip, current_account, is_admin, is_coordinating, optional_account, require_analyst,
-                   require_clinical)
+from .deps import (client_ip, current_account, is_admin, is_care_coordinator, is_coordinating, optional_account,
+                   require_analyst, require_clinical)
 from .labels import (ADM_SOURCE, ADM_TYPE, DB_TO_CSV, MED_LABEL, MEDICATION_COLUMNS,
                      READMITTED_TEXT, DEST, icd9_group, lab)
 from .settings import CONTACT_EVENTS, CORS_ORIGINS, DUE_HOURS, OUTCOME_EVENTS, SUGGESTED_ACTIONS
@@ -146,20 +147,71 @@ def public_fu(fu):
     return {k: v for k, v in fu.items() if not k.startswith("_")} if fu else fu
 
 
+def is_assignee(acct, fu) -> bool:
+    """The follow-up is assigned to the signed-in person's Personnel ID."""
+    return bool(acct and fu and acct.get("staff_id")) and fu["assigned_to"] == acct["staff_id"]
+
+
+def is_creator(acct, fu) -> bool:
+    """The signed-in account created (planned) the follow-up."""
+    return bool(acct and fu) and fu.get("_created_by") is not None and fu["_created_by"] == acct["account_id"]
+
+
 def can_view_followup(acct, fu) -> bool:
     """Full detail (notes, history) only for the assignee, whoever created it, or an admin."""
     if not acct or not fu:
         return False
-    if is_admin(acct):
-        return True
-    return (bool(acct.get("staff_id")) and fu["assigned_to"] == acct["staff_id"]) or \
-        (fu.get("_created_by") is not None and fu["_created_by"] == acct["account_id"])
+    return is_admin(acct) or is_assignee(acct, fu) or is_creator(acct, fu)
 
 
 def can_log_followup(acct, fu) -> bool:
-    if not acct or not fu or acct["role"] not in CLINICAL_ROLES:
+    """Outcomes are recorded by the assignee (or an administrator), never by a coordinator on the
+    nurse's behalf, and a closed follow-up takes no more outcomes."""
+    if not acct or not fu or acct["role"] not in CLINICAL_ROLES or fu["status"] == "done":
         return False
-    return is_admin(acct) or (bool(acct.get("staff_id")) and fu["assigned_to"] == acct["staff_id"])
+    return is_admin(acct) or is_assignee(acct, fu)
+
+
+def can_reassign(acct, fu) -> bool:
+    """Administrators reassign anything; a Care Coordinator reassigns the OPEN follow-ups they created."""
+    if not acct or not fu:
+        return False
+    if is_admin(acct):
+        return True
+    return is_care_coordinator(acct) and is_creator(acct, fu) and fu["status"] != "done"
+
+
+# PATCH fields per relationship to the follow-up (administrators may change every field).
+ASSIGNEE_FIELDS = {"status", "action_type", "override_reason", "due_at"}   # the person doing the work
+CREATOR_FIELDS = {"assigned_to", "due_at"}                                  # coordinator who delegated it
+
+
+def check_assignee(acct, assignee, request, target):
+    """Raise unless the signed-in person may assign a follow-up to `assignee` (a Personnel ID).
+    Administrators: anyone on the staff list, or nobody. Care Coordinators: themselves, or a person
+    whose ACCOUNT role is Nurse with an active, verified account. Nurses: only themselves."""
+    if assignee is None:
+        if is_admin(acct):
+            return
+        raise HTTPException(400, "Choose who will carry out this follow-up.")
+    if acct.get("staff_id") and assignee == acct["staff_id"]:
+        return
+    if not is_coordinating(acct):
+        _deny(acct, request, target, {"action": "assign_other", "to": assignee},
+              "You can only assign follow-ups to yourself. A care coordinator or administrator can assign "
+              "them to other people.")
+    s = one("SELECT s.staff_id, s.name, a.role AS account_role, a.status, a.is_verified FROM staff s "
+            "LEFT JOIN staff_accounts a ON a.staff_id = s.staff_id WHERE s.staff_id = :s", s=assignee)
+    if not s:
+        raise HTTPException(400, "Unknown staff member.")
+    if is_admin(acct):
+        return
+    if s["account_role"] not in DELEGATE_TO_ROLES:
+        _deny(acct, request, target, {"action": "assign_other", "to": assignee},
+              "Care Coordinators can assign follow-ups to nurses or to themselves.")
+    if s["status"] != "active" or not s["is_verified"]:
+        raise HTTPException(400, f"{s['name']} does not have an active, verified account, so follow-ups "
+                                 "cannot be assigned to them.")
 
 
 def restricted_fu(fu):
@@ -409,6 +461,7 @@ def encounter(encounter_id: int, request: Request, acct=Depends(current_account)
         "permissions": {
             "can_create_followup": acct["role"] in CLINICAL_ROLES and scored and raw["deleted_at"] is None,
             "can_assign_others": is_coordinating(acct),
+            "can_reassign": bool(fu) and can_reassign(acct, fu),
             "can_log_followup": bool(fu) and can_log_followup(acct, fu),
             "can_delete_encounter": records.can_delete_encounter(acct, raw),
             "can_delete_patient": records.can_delete_patient(acct, patient_row, siblings),
@@ -470,21 +523,21 @@ def create_followup(body: FollowupIn, request: Request, acct=Depends(require_cli
                                  "cannot be planned from the worklist.")
     if one("SELECT followup_id FROM followups WHERE prediction_id = :p", p=body.prediction_id):
         raise HTTPException(409, "A follow-up already exists for this discharge.")
-    assignee = body.assigned_to or (None if is_coordinating(acct) else acct.get("staff_id"))
-    if not is_coordinating(acct):
-        if not acct.get("staff_id"):
+    # No assignee given: administrators may leave it unassigned; everyone else takes it themselves.
+    assignee = body.assigned_to or None
+    if assignee is None and not is_admin(acct):
+        assignee = acct.get("staff_id")
+        if not assignee:
+            if is_care_coordinator(acct):
+                raise HTTPException(400, "Choose a nurse to carry out this follow-up.")
             raise HTTPException(403, "Your account is not linked to a Personnel ID, so follow-ups cannot be "
                                      "assigned to you. Ask an administrator.")
-        if assignee != acct["staff_id"]:
-            _deny(acct, request, body.prediction_id, {"action": "assign_other", "to": assignee},
-                  "You can only assign follow-ups to yourself. Only an administrator can assign them to other people.")
+    check_assignee(acct, assignee, request, body.prediction_id)
     reason = (body.override_reason or "").strip()[:500] or None
     if body.action_type != SUGGESTED_ACTIONS[p["risk_tier"]] and not reason:
         raise HTTPException(400, "Give a short reason for choosing a different action.")
     if len(body.action_type) > 128:
         raise HTTPException(422, "Action type is too long.")
-    if assignee and not one("SELECT staff_id FROM staff WHERE staff_id = :s", s=assignee):
-        raise HTTPException(400, "Unknown staff member.")
     with engine.begin() as c:
         nums = [int(r[0][1:]) for r in c.execute(text("SELECT followup_id FROM followups FOR UPDATE"))
                 if r[0][1:].isdigit()]
@@ -508,19 +561,31 @@ def create_followup(body: FollowupIn, request: Request, acct=Depends(require_cli
 @app.patch("/api/followups/{fid}")
 def update_followup(fid: str, body: FollowupPatch, request: Request, acct=Depends(require_clinical)):
     fu = get_followup(fid)
-    is_assignee = bool(acct.get("staff_id")) and fu["assigned_to"] == acct["staff_id"]
-    # Non-admins manage only follow-ups assigned to them (creating one for someone else is not allowed).
-    if not (is_admin(acct) or is_assignee):
+    admin, assignee, creator = is_admin(acct), is_assignee(acct, fu), is_creator(acct, fu)
+    delegator = is_care_coordinator(acct) and creator      # the coordinator who planned and delegated it
+    if not (admin or assignee or delegator):
         _deny(acct, request, fid, {"action": "update"}, "This follow-up is assigned to someone else.")
     changes = body.model_dump(exclude_unset=True)
+    if changes.get("assigned_to", object()) == fu["assigned_to"]:
+        changes.pop("assigned_to")                          # unchanged: not a reassignment
+    if not admin:
+        # Field-level rules: the assignee works the follow-up (status, outcome-related fields); the
+        # coordinator who delegated it manages the assignment. Neither can do the other's part.
+        allowed = (ASSIGNEE_FIELDS if assignee else set()) | (CREATOR_FIELDS if delegator else set())
+        extra = sorted(set(changes) - allowed)
+        if extra:
+            if "assigned_to" in extra:
+                _deny(acct, request, fid, {"action": "reassign", "to": changes["assigned_to"]},
+                      "Only the care coordinator who created this follow-up, or an administrator, can reassign it.")
+            _deny(acct, request, fid, {"action": "update", "fields": extra},
+                  "Only the person this follow-up is assigned to can update its status or outcome.")
+        if fu["status"] == "done" and any(k != "status" or v != "done" for k, v in changes.items()):
+            raise HTTPException(409, "This follow-up is closed. Ask an administrator if it needs to be reopened.")
     if "status" in changes and changes["status"] not in ("assigned", "in_progress", "done"):
         raise HTTPException(400, "Status must be assigned, in progress or done.")
-    if "assigned_to" in changes and changes["assigned_to"] != fu["assigned_to"]:
-        if not is_coordinating(acct):
-            _deny(acct, request, fid, {"action": "reassign", "to": changes["assigned_to"]},
-                  "Only an administrator can reassign a follow-up to someone else.")
-        if changes["assigned_to"] and not one("SELECT staff_id FROM staff WHERE staff_id = :s", s=changes["assigned_to"]):
-            raise HTTPException(400, "Unknown staff member.")
+    if "assigned_to" in changes:
+        changes["assigned_to"] = changes["assigned_to"] or None
+        check_assignee(acct, changes["assigned_to"], request, fid)
     if "due_at" in changes:
         try:
             datetime.fromisoformat(changes["due_at"])
@@ -531,17 +596,21 @@ def update_followup(fid: str, body: FollowupPatch, request: Request, acct=Depend
         sets = ", ".join(f"{k} = :{k}" for k in changes)
         with engine.begin() as c:
             c.execute(text(f"UPDATE followups SET {sets} WHERE followup_id = :fid"), {**changes, "fid": fid})
+            detail = {"fields": sorted(k for k in changes if k != "updated_at")}
+            if "assigned_to" in changes:
+                detail.update(assigned_from=fu["assigned_to"], assigned_to=changes["assigned_to"])
             audit.record(audit.FOLLOWUP_UPDATE, actor=acct, target_type="followup", target_id=fid,
-                         detail={"fields": sorted(k for k in changes if k != "updated_at")},
-                         ip=client_ip(request), conn=c)
+                         detail=detail, ip=client_ip(request), conn=c)
     return public_fu(get_followup(fid))
 
 
 @app.post("/api/followups/{fid}/events", status_code=201)
 def add_event(fid: str, body: EventIn, request: Request, acct=Depends(require_clinical)):
     fu = get_followup(fid)
-    if not can_log_followup(acct, fu):
+    if not (is_admin(acct) or is_assignee(acct, fu)):
         _deny(acct, request, fid, {"action": "log_event"}, "Only the person this follow-up is assigned to can log outcomes.")
+    if fu["status"] == "done":      # logging again would silently reopen it
+        raise HTTPException(409, "This follow-up is already closed. Ask an administrator if it needs to be reopened.")
     if body.event_type not in OUTCOME_EVENTS:
         raise HTTPException(422, f"Outcome must be one of: {', '.join(OUTCOME_EVENTS)}.")
     now = clock.now_iso()
@@ -573,12 +642,27 @@ def _with_patient(fus):
     return out
 
 
+# SQL scopes for a Care Coordinator's follow-ups (:me_s = their Personnel ID or '', :me_a = account id).
+CC_MINE = "f.assigned_to = :me_s"
+CC_DELEGATED = "f.created_by = :me_a AND (f.assigned_to IS NULL OR f.assigned_to <> :me_s)"
+SCOPES = ("all", "mine", "delegated")
+
+
 @app.get("/api/followups")
 def followups(request: Request, assigned_to: Optional[str] = None, status: Optional[str] = None,
-              acct=Depends(require_clinical)):
-    """My Follow-ups. Everyone but an administrator only ever gets their own assignments,
-    whatever `assigned_to` says."""
-    if not is_admin(acct):
+              scope: Optional[str] = None, acct=Depends(require_clinical)):
+    """My Follow-ups, limited in the query itself to what the signed-in person may see:
+    * Nurse: only follow-ups assigned to them, whatever `assigned_to` says.
+    * Care Coordinator: assigned to them, or created by them (delegated). `scope` = mine | delegated
+      | all (default) and `assigned_to` (e.g. one nurse) only narrow that set.
+    * Administrator: everyone's; `assigned_to` filters by person."""
+    if scope not in (None, "", *SCOPES):
+        raise HTTPException(422, "Scope must be all, mine or delegated.")
+    where, params = ["1=1"], {}
+    if is_care_coordinator(acct):
+        params.update(me_s=acct.get("staff_id") or "", me_a=acct["account_id"])
+        where.append({"mine": CC_MINE, "delegated": CC_DELEGATED}.get(scope, f"({CC_MINE} OR f.created_by = :me_a)"))
+    elif not is_admin(acct):
         mine = acct.get("staff_id")
         if assigned_to and assigned_to != mine:
             _deny(acct, request, assigned_to, {"action": "list_other"},
@@ -586,7 +670,6 @@ def followups(request: Request, assigned_to: Optional[str] = None, status: Optio
         if not mine:
             return []
         assigned_to = mine
-    where, params = ["1=1"], {}
     if assigned_to:
         where.append("f.assigned_to = :a")
         params["a"] = assigned_to
@@ -598,7 +681,8 @@ def followups(request: Request, assigned_to: Optional[str] = None, status: Optio
 
 @app.get("/api/followups/stats")
 def followup_stats(acct=Depends(require_clinical)):
-    """Live counts for the signed-in person (and, for admins, everyone)."""
+    """Live counts for the signed-in person: their own assignments, the ones a Care Coordinator
+    delegated to others, and (for admins) everyone's."""
     def counts(where, **p):
         r = rows(f"SELECT f.status, f.due_at FROM followups f JOIN encounters e ON e.encounter_id = f.encounter_id "
                  f"WHERE {ACTIVE} AND {where}", **p)
@@ -608,8 +692,32 @@ def followup_stats(acct=Depends(require_clinical)):
                 "done": sum(x["status"] == "done" for x in r),
                 "overdue": sum(x["status"] != "done" and x["due_at"] < now for x in r)}
     out = {"mine": counts("f.assigned_to = :a", a=acct.get("staff_id")) if acct.get("staff_id") else None}
+    if is_care_coordinator(acct):
+        out["delegated"] = counts(CC_DELEGATED, me_s=acct.get("staff_id") or "", me_a=acct["account_id"])
     if is_admin(acct):
         out["all"] = counts("1=1")
+    return out
+
+
+@app.get("/api/followups/assignees")
+def followup_assignees(acct=Depends(require_clinical)):
+    """People the signed-in person may assign a follow-up to (same rules as check_assignee).
+    Only the name, job title and access role are returned, never account details."""
+    me = acct.get("staff_id")
+    out = []
+    for r in rows("SELECT s.staff_id, s.name, s.role AS job_title, a.role AS account_role, a.status, a.is_verified "
+                  "FROM staff s LEFT JOIN staff_accounts a ON a.staff_id = s.staff_id ORDER BY s.staff_id"):
+        if r["staff_id"] == me:
+            ok = True
+        elif is_admin(acct):
+            ok = bool(r["job_title"])        # as before: anyone on the staff list with a job title
+        elif is_care_coordinator(acct):
+            ok = r["account_role"] in DELEGATE_TO_ROLES and r["status"] == "active" and bool(r["is_verified"])
+        else:
+            ok = False
+        if ok:
+            out.append({"id": r["staff_id"], "name": r["name"], "role": r["job_title"] or "",
+                        "account_role": r["account_role"], "self": r["staff_id"] == me})
     return out
 
 

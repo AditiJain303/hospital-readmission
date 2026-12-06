@@ -57,7 +57,13 @@ def is_admin(acct) -> bool:
 
 
 def is_coordinating(acct) -> bool:
+    """May assign follow-ups to other people (Administrator or Care Coordinator). What each role
+    may assign, to whom, and which follow-ups it may reassign is checked per endpoint in main.py."""
     return bool(acct) and acct["role"] in COORDINATING_ROLES
+
+
+def is_care_coordinator(acct) -> bool:
+    return bool(acct) and acct["role"] == "Care Coordinator"
 
 
 # Convenience dependencies for common gates.

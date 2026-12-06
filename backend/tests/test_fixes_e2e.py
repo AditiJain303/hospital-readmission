@@ -25,6 +25,7 @@ TAG = uuid.uuid4().hex[:5]
 PREFIX = f"fx{TAG}_"
 PW = "Str0ngPass99x"
 S_A, S_B, S_C, S_D = f"za{TAG}"[:8], f"zb{TAG}"[:8], f"zc{TAG}"[:8], f"zd{TAG}"[:8]   # Personnel IDs (staff rows)
+S_E, S_F = f"ze{TAG}"[:8], f"zf{TAG}"[:8]          # nurses whose accounts are inactive / not verified
 TODAY = date.today().isoformat()
 _enc, _pat, _accts = [], [], {}
 
@@ -73,8 +74,11 @@ def tok(key, by="username"):
 def setup_and_cleanup():
     with engine.begin() as c:
         for sid, name in ((S_A, "FX Nurse A"), (S_B, "FX Nurse B"), (S_C, "FX Coordinator"),
-                          (S_D, "FX Coordinator 2")):
+                          (S_D, "FX Coordinator 2"), (S_E, "FX Inactive Nurse"), (S_F, "FX Unverified Nurse")):
             c.execute(text("INSERT INTO staff (staff_id, name, role) VALUES (:s, :n, 'Test')"), {"s": sid, "n": name})
+    for key, sid, status, verified in (("nurseE", S_E, "inactive", True), ("nurseF", S_F, "pending", False)):
+        _accts[key] = accounts.create_account(username=f"{PREFIX}{key}", full_name=f"FX {key}", role="Nurse",
+                                              password=PW, staff_id=sid, status=status, is_verified=verified)
     mk("Nurse", S_A, "nurseA")
     mk("Nurse", S_B, "nurseB")
     mk("Care Coordinator", S_C, "cc")
@@ -100,8 +104,8 @@ def setup_and_cleanup():
         c.execute(text("UPDATE encounters SET deleted_by = NULL WHERE deleted_by IN :i").bindparams(exp), {"i": ids})
         c.execute(text("DELETE FROM sessions WHERE account_id IN :i").bindparams(exp), {"i": ids})
         c.execute(text("DELETE FROM staff_accounts WHERE account_id IN :i").bindparams(exp), {"i": ids})
-        c.execute(text("DELETE FROM staff WHERE staff_id IN (:a, :b, :c, :d)"),
-                  {"a": S_A, "b": S_B, "c": S_C, "d": S_D})
+        c.execute(text("DELETE FROM staff WHERE staff_id IN :s").bindparams(bindparam("s", expanding=True)),
+                  {"s": [S_A, S_B, S_C, S_D, S_E, S_F]})
         c.execute(text("DELETE FROM audit_log WHERE actor_username LIKE :p"), {"p": PREFIX + "%"})
 
 
@@ -342,41 +346,220 @@ def test_my_followups_only_own_and_private():
     assert r.status_code == 201 and r.json()["assigned_to"] == S_B
 
 
-def test_coordinator_cannot_assign_or_manage_another_coordinators_followups():
-    """Assignment ownership: a Care Coordinator works only on follow-ups assigned to them."""
+def _enc_of(token, encounter_id):
+    return client.get(f"/api/encounters/{encounter_id}", headers=h(token)).json()
+
+
+def _fu_row(fid):
+    with engine.connect() as c:
+        fu = c.execute(text("SELECT * FROM followups WHERE followup_id = :f"), {"f": fid}).mappings().one()
+        evs = c.execute(text("SELECT event_type, note, staff_id FROM followup_events WHERE followup_id = :f "
+                             "ORDER BY event_id"), {"f": fid}).mappings().all()
+    return fu, [dict(e) for e in evs]
+
+
+def test_coordinator_delegates_to_nurse_who_works_and_closes_it():
+    """Closed loop: risk -> intervention -> nurse assignment -> outreach -> outcome -> monitoring -> closure."""
     from backend.settings import SUGGESTED_ACTIONS
-    cc, cc2, admin = tok("cc"), tok("cc2"), tok("admin")
-    enc = client.get(f"/api/encounters/{_fu_target()['encounter_id']}", headers=h(cc)).json()
-    assert enc["permissions"]["can_assign_others"] is False
+    cc, a, b, admin = tok("cc"), tok("nurseA"), tok("nurseB"), tok("admin")
+    res = _fu_target()
+    enc = _enc_of(cc, res["encounter_id"])
+    assert enc["permissions"]["can_assign_others"] and enc["permissions"]["can_create_followup"]
+    assert enc["tier"] and enc["reasons"]                                 # risk + why, to decide on
+    # the assignment list: eligible nurses and the coordinator, nothing about accounts
+    people = client.get("/api/followups/assignees", headers=h(cc)).json()
+    ids = {p["id"] for p in people}
+    assert {S_A, S_B, S_C} <= ids and not ids & {S_D, S_E, S_F}
+    assert all(set(p) == {"id", "name", "role", "account_role", "self"} for p in people)
+    assert all(p["account_role"] == "Nurse" for p in people if not p["self"])
+    assert "password" not in str(people) and "username" not in str(people)
+
+    # 1. intervention + nurse: overriding the suggestion still needs a reason
+    body = {"prediction_id": enc["prediction_id"], "action_type": "Community nurse home visit", "assigned_to": S_A}
+    assert body["action_type"] != SUGGESTED_ACTIONS[enc["tier"]]
+    assert client.post("/api/followups", headers=h(cc), json=body).status_code == 400
+    r = client.post("/api/followups", headers=h(cc), json={**body, "override_reason": "Lives alone, prefers a visit"})
+    assert r.status_code == 201, r.text
+    fid = r.json()["id"]
+    assert r.json()["assigned_to"] == S_A and r.json()["status"] == "assigned"
+    row, evs = _fu_row(fid)
+    assert row["created_by"] == _accts["cc"]["account_id"] and row["assigned_to"] == S_A
+    assert evs == [{"event_type": "Created", "note": "Changed from suggestion: Lives alone, prefers a visit",
+                    "staff_id": S_C}]                                     # who planned it
+    # duplicates are still refused
+    assert client.post("/api/followups", headers=h(cc), json={**body, "override_reason": "again"}).status_code == 409
+
+    # 2. the nurse gets it on My follow-ups, with full detail and outcome controls
+    mine = next(f for f in client.get("/api/followups", headers=h(a)).json() if f["id"] == fid)
+    assert mine["last_event"] == "Assigned" and mine["override_reason"] == "Lives alone, prefers a visit"
+    pa = _enc_of(a, res["encounter_id"])
+    assert pa["permissions"]["can_log_followup"] and not pa["permissions"]["can_reassign"]
+    assert not pa["permissions"]["can_assign_others"] and not pa["followup"].get("restricted")
+    assert client.get(f"/api/patients/{res['patient_nbr']}/contact", headers=h(a)).status_code == 200
+    pc = _enc_of(cc, res["encounter_id"])
+    assert pc["permissions"]["can_reassign"] and not pc["permissions"]["can_log_followup"]
+
+    # 3. another nurse: no details, no changes
+    seen = _enc_of(b, res["encounter_id"])["followup"]
+    assert seen["restricted"] and seen["events"] == [] and seen["override_reason"] is None
+    assert not any(f["id"] == fid for f in client.get("/api/followups", headers=h(b)).json())
+    for patch in ({"status": "done"}, {"assigned_to": S_B}, {"due_at": "2030-01-01T09:00:00"}):
+        assert client.patch(f"/api/followups/{fid}", headers=h(b), json=patch).status_code == 403, patch
+    assert client.post(f"/api/followups/{fid}/events", headers=h(b), json={"event_type": "Attempted"}).status_code == 403
+    # ...and the coordinator does not record outcomes on the nurse's behalf
+    assert client.post(f"/api/followups/{fid}/events", headers=h(cc), json={"event_type": "Reached"}).status_code == 403
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"status": "done"}).status_code == 403
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"action_type": "x"}).status_code == 403
+
+    # 4/5. the nurse records attempts and outcomes with notes
+    for ev, note in (("Attempted", "No answer, voicemail left"), ("Reached", "Spoke to daughter"),
+                     ("Appointment booked", "GP review Tuesday")):
+        r = client.post(f"/api/followups/{fid}/events", headers=h(a), json={"event_type": ev, "note": note})
+        assert r.status_code == 201, r.text
+        assert r.json()["status"] == "in_progress" and r.json()["events"][0] == {**r.json()["events"][0],
+                                                                               "event_type": ev, "note": note, "staff_id": S_A}
+    assert client.patch(f"/api/followups/{fid}", headers=h(a), json={"status": "in_progress"}).status_code == 200
+    assert client.patch(f"/api/followups/{fid}", headers=h(a), json={"assigned_to": S_B}).status_code == 403   # no hand-offs
+    assert client.post(f"/api/followups/{fid}/events", headers=h(a), json={"event_type": "Texted"}).status_code == 422
+
+    # 7. the coordinator monitors progress, notes and history
+    d = next(f for f in client.get("/api/followups?scope=delegated", headers=h(cc)).json() if f["id"] == fid)
+    assert d["status"] == "in_progress" and d["last_event"] == "Appointment booked" and d["assigned_to"] == S_A
+    assert [e["event_type"] for e in d["events"]] == ["Appointment booked", "Reached", "Attempted", "Created"]
+    assert d["events"][1]["note"] == "Spoke to daughter" and d["patient"]["tier"] == enc["tier"]
+    assert any(f["id"] == fid for f in client.get(f"/api/followups?assigned_to={S_A}", headers=h(cc)).json())
+    assert not any(f["id"] == fid for f in client.get(f"/api/followups?assigned_to={S_B}", headers=h(cc)).json())
+    assert not any(f["id"] == fid for f in client.get("/api/followups?scope=mine", headers=h(cc)).json())
+    assert client.get("/api/followups?scope=everyone", headers=h(cc)).status_code == 422
+    st0 = client.get("/api/followups/stats", headers=h(cc)).json()["delegated"]
+    assert st0["in_progress"] >= 1
+
+    # 6. closing it marks it done
+    r = client.post(f"/api/followups/{fid}/events", headers=h(a), json={"event_type": "Closed", "note": "Seen by GP"})
+    assert r.status_code == 201 and r.json()["status"] == "done"
+    st1 = client.get("/api/followups/stats", headers=h(cc)).json()["delegated"]
+    assert st1["done"] == st0["done"] + 1 and st1["in_progress"] == st0["in_progress"] - 1
+    # a closed follow-up is not reopened by accident
+    assert client.post(f"/api/followups/{fid}/events", headers=h(a), json={"event_type": "Reached"}).status_code == 409
+    assert client.patch(f"/api/followups/{fid}", headers=h(a), json={"status": "in_progress"}).status_code == 409
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"assigned_to": S_B}).status_code == 409
+    assert not _enc_of(a, res["encounter_id"])["permissions"]["can_log_followup"]
+    assert not _enc_of(cc, res["encounter_id"])["permissions"]["can_reassign"]
+
+    # 8. persisted: new sessions (sign out, sign in again) see the same state
+    for t in (a, cc):
+        client.post("/api/auth/logout", headers=h(t))
+    a2, cc2 = tok("nurseA", by="personnel"), tok("cc", by="personnel")
+    fu_cc = _enc_of(cc2, res["encounter_id"])["followup"]
+    assert fu_cc["status"] == "done" and fu_cc["events"][0]["event_type"] == "Closed" and fu_cc["events"][0]["staff_id"] == S_A
+    assert next(f for f in client.get("/api/followups", headers=h(a2)).json() if f["id"] == fid)["last_event"] == "Closed"
+    row, evs = _fu_row(fid)
+    assert row["status"] == "done" and row["assigned_to"] == S_A and row["created_by"] == _accts["cc"]["account_id"]
+    assert [e["event_type"] for e in evs] == ["Created", "Attempted", "Reached", "Appointment booked", "Closed"]
+    assert {e["staff_id"] for e in evs[1:]} == {S_A}
+    # the worklist shows the result too
+    wl = client.get(f"/api/worklist?date={TODAY}", headers=h(cc2)).json()
+    assert next(x for x in wl["rows"] if x["encounter_id"] == res["encounter_id"])["followup_status"] == "Closed"
+    # 11. administrators keep full control (and may reopen)
+    assert any(f["id"] == fid for f in client.get(f"/api/followups?assigned_to={S_A}", headers=h(admin)).json())
+    assert client.patch(f"/api/followups/{fid}", headers=h(admin), json={"status": "in_progress"}).json()["status"] == "in_progress"
+
+
+def test_coordinator_assignment_is_limited_to_eligible_nurses():
+    from backend.settings import SUGGESTED_ACTIONS
+    cc, cc2, a, b, admin = tok("cc"), tok("cc2"), tok("nurseA"), tok("nurseB"), tok("admin")
+    enc = _enc_of(cc, _fu_target()["encounter_id"])
     body = {"prediction_id": enc["prediction_id"], "action_type": SUGGESTED_ACTIONS[enc["tier"]]}
-    # cannot assign to another coordinator (or anyone else), whatever the request says
-    for other in (S_D, S_A):
-        r = client.post("/api/followups", headers=h(cc), json={**body, "assigned_to": other})
-        assert r.status_code == 403, r.text
+    # 10. not another coordinator, not an inactive or unverified nurse, not an unknown ID
+    for bad, code in ((S_D, 403), (S_E, 400), (S_F, 400), ("nobody1", 400)):
+        r = client.post("/api/followups", headers=h(cc), json={**body, "assigned_to": bad})
+        assert r.status_code == code, (bad, r.text)
+    assert "active, verified" in client.post("/api/followups", headers=h(cc),
+                                             json={**body, "assigned_to": S_E}).json()["detail"]
     with engine.connect() as c:
         n = c.execute(text("SELECT COUNT(*) FROM audit_log WHERE action = 'access.denied' AND actor_username = :u "
                            "AND detail LIKE '%assign_other%'"), {"u": _accts["cc"]["username"]}).scalar()
-    assert n >= 2
-    # taking it themselves works (explicitly or by default)
-    r = client.post("/api/followups", headers=h(cc), json={**body, "assigned_to": S_C})
+    assert n >= 1
+    # self-assignment still works (default when no assignee is given)
+    r = client.post("/api/followups", headers=h(cc), json=body)
     assert r.status_code == 201 and r.json()["assigned_to"] == S_C
     fid = r.json()["id"]
-    # ...but they cannot hand it over to another coordinator afterwards
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"status": "in_progress"}).status_code == 200
+    # the creator reassigns their open follow-up to a nurse, only to eligible people
     assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"assigned_to": S_D}).status_code == 403
-    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"assigned_to": None}).status_code == 403
-    # the other coordinator cannot manage it, take it over or log on it
-    assert client.patch(f"/api/followups/{fid}", headers=h(cc2), json={"status": "done"}).status_code == 403
-    assert client.patch(f"/api/followups/{fid}", headers=h(cc2), json={"assigned_to": S_D}).status_code == 403
-    assert client.post(f"/api/followups/{fid}/events", headers=h(cc2), json={"event_type": "Closed"}).status_code == 403
-    # the owner manages their own
-    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"status": "in_progress"}).json()["status"] == "in_progress"
-    # an administrator can still reassign; then the original coordinator no longer manages it
-    r = client.patch(f"/api/followups/{fid}", headers=h(admin), json={"assigned_to": S_D})
-    assert r.status_code == 200 and r.json()["assigned_to"] == S_D
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"assigned_to": S_E}).status_code == 400
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"assigned_to": None}).status_code == 400
+    r = client.patch(f"/api/followups/{fid}", headers=h(cc), json={"assigned_to": S_B})
+    assert r.status_code == 200 and r.json()["assigned_to"] == S_B
+    with engine.connect() as c:
+        det = c.execute(text("SELECT detail FROM audit_log WHERE action = 'followup.update' AND target_id = :f "
+                             "ORDER BY audit_id DESC LIMIT 1"), {"f": fid}).scalar()
+    assert S_C in det and S_B in det                                      # from -> to is audited
+    # once delegated: the coordinator manages the assignment, the nurse the work
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"due_at": "2030-01-02T10:00:00"}).status_code == 200
     assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"status": "done"}).status_code == 403
-    assert client.patch(f"/api/followups/{fid}", headers=h(cc2), json={"status": "done"}).json()["status"] == "done"
-    # admin view of the encounter offers assigning to others
-    assert client.get(f"/api/encounters/{enc['encounter_id']}", headers=h(admin)).json()["permissions"]["can_assign_others"]
+    assert client.post(f"/api/followups/{fid}/events", headers=h(b), json={"event_type": "Attempted"}).status_code == 201
+    assert client.patch(f"/api/followups/{fid}", headers=h(b), json={"assigned_to": S_A}).status_code == 403
+    # the creator may move it to another nurse
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc), json={"assigned_to": S_A}).json()["assigned_to"] == S_A
+    assert client.post(f"/api/followups/{fid}/events", headers=h(b), json={"event_type": "Reached"}).status_code == 403
+    # another coordinator: cannot see the details, manage or log it
+    assert not any(f["id"] == fid for f in client.get("/api/followups", headers=h(cc2)).json())
+    assert _enc_of(cc2, enc["encounter_id"])["followup"]["restricted"]
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc2), json={"assigned_to": S_B}).status_code == 403
+    assert client.patch(f"/api/followups/{fid}", headers=h(cc2), json={"status": "done"}).status_code == 403
+    assert client.post(f"/api/followups/{fid}/events", headers=h(cc2), json={"event_type": "Closed"}).status_code == 403
+    # a coordinator who did NOT create a follow-up cannot reassign it, even when it is assigned to them
+    enc2 = _enc_of(cc, _fu_target()["encounter_id"])
+    r = client.post("/api/followups", headers=h(admin), json={"prediction_id": enc2["prediction_id"],
+                    "action_type": SUGGESTED_ACTIONS[enc2["tier"]], "assigned_to": S_C})
+    assert r.status_code == 201
+    fid2 = r.json()["id"]
+    assert not _enc_of(cc, enc2["encounter_id"])["permissions"]["can_reassign"]
+    assert client.patch(f"/api/followups/{fid2}", headers=h(cc), json={"assigned_to": S_A}).status_code == 403
+    assert client.post(f"/api/followups/{fid2}/events", headers=h(cc), json={"event_type": "Reached"}).status_code == 201
+    # 11. administrators still assign to anyone on the staff list and reassign anything
+    r = client.patch(f"/api/followups/{fid2}", headers=h(admin), json={"assigned_to": S_D})
+    assert r.status_code == 200 and r.json()["assigned_to"] == S_D
+    assert client.patch(f"/api/followups/{fid2}", headers=h(cc2), json={"status": "done"}).json()["status"] == "done"
+    assert _enc_of(admin, enc2["encounter_id"])["permissions"]["can_assign_others"]
+    admin_people = {p["id"] for p in client.get("/api/followups/assignees", headers=h(admin)).json()}
+    assert {S_A, S_B, S_C, S_D} <= admin_people
+
+
+def test_nurse_cannot_delegate():
+    from backend.settings import SUGGESTED_ACTIONS
+    b = tok("nurseB")
+    enc = _enc_of(b, _fu_target()["encounter_id"])
+    assert enc["permissions"]["can_assign_others"] is False
+    assert [p["id"] for p in client.get("/api/followups/assignees", headers=h(b)).json()] == [S_B]
+    body = {"prediction_id": enc["prediction_id"], "action_type": SUGGESTED_ACTIONS[enc["tier"]]}
+    for other in (S_A, S_C):
+        r = client.post("/api/followups", headers=h(b), json={**body, "assigned_to": other})
+        assert r.status_code == 403 and "yourself" in r.json()["detail"]
+    r = client.post("/api/followups", headers=h(b), json=body)
+    assert r.status_code == 201 and r.json()["assigned_to"] == S_B
+    assert client.get("/api/followups?scope=delegated", headers=h(b)).status_code == 200   # scope is ignored
+    assert all(f["assigned_to"] == S_B for f in client.get("/api/followups?scope=delegated", headers=h(b)).json())
+    assert "delegated" not in client.get("/api/followups/stats", headers=h(b)).json()
+    # analysts have no follow-up features at all
+    assert client.get("/api/followups/assignees", headers=an()).status_code == 403
+    assert client.get("/api/followups/assignees").status_code == 401
+
+
+def test_bulk_delegation_to_a_nurse_with_partial_failure():
+    """The worklist's bulk action: one request per patient above the line; existing ones are skipped (409)."""
+    from backend.settings import SUGGESTED_ACTIONS
+    cc, a = tok("cc"), tok("nurseA")
+    encs = [_enc_of(cc, _fu_target()["encounter_id"]) for _ in range(3)]
+    first = {"prediction_id": encs[0]["prediction_id"], "action_type": SUGGESTED_ACTIONS[encs[0]["tier"]]}
+    assert client.post("/api/followups", headers=h(cc), json=first).status_code == 201       # already has one
+    codes = [client.post("/api/followups", headers=h(cc), json={
+        "prediction_id": e["prediction_id"], "action_type": SUGGESTED_ACTIONS[e["tier"]], "assigned_to": S_A}).status_code
+        for e in encs]
+    assert codes == [409, 201, 201]
+    mine = {f["encounter_id"] for f in client.get("/api/followups", headers=h(a)).json()}
+    assert {encs[1]["encounter_id"], encs[2]["encounter_id"]} <= mine and encs[0]["encounter_id"] not in mine
 
 
 def test_followup_changes_update_live_stats():

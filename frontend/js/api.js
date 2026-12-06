@@ -130,6 +130,8 @@ const live = {
   updateFollowup: (id, body) => http("PATCH", `/api/followups/${id}`, { body }),
   addEvent: (id, body) => http("POST", `/api/followups/${id}/events`, { body }),
   followups: (q) => http("GET", "/api/followups", { query: q }),
+  // People the signed-in person may assign a follow-up to (decided by the API, per role).
+  followupAssignees: () => http("GET", "/api/followups/assignees"),
   overview: (q) => http("GET", "/api/overview", { query: q }),
   missed: (q) => http("GET", "/api/analytics/missed", { query: q }),
   subgroups: (q) => http("GET", "/api/analytics/subgroups", { query: q }),
@@ -250,6 +252,26 @@ function mockAccount() {
   try { return JSON.parse(localStorage.getItem("rri.account")); } catch { return null; }
 }
 const mockIsAdmin = () => mockAccount()?.role === "Administrator";
+const mockIsCoordinator = () => mockAccount()?.role === "Care Coordinator";
+// Demo staff have no account records, so their access role follows the same job-title rule that
+// `python -m backend.personnel bootstrap` uses for real accounts (nurse coordinators -> Care Coordinator).
+const mockAccountRole = (s) => (s && s.role ? (/^(nurse|care) coordinator$/i.test(s.role) ? "Care Coordinator" : "Nurse") : null);
+const mockCreatedBy = new Map();      // follow-up id -> username of the creator (demo session only)
+const mockIsAssignee = (fu) => !!mockAccount()?.staff_id && fu.assigned_to === mockAccount().staff_id;
+const mockIsCreator = (fu) => !!mockAccount() && mockCreatedBy.get(fu.id) === mockAccount().username;
+// Mirrors check_assignee() in backend/main.py.
+async function mockCheckAssignee(assignee) {
+  const me = mockAccount();
+  if (!assignee) {
+    if (mockIsAdmin()) return;
+    throw new ApiError(400, "Choose who will carry out this follow-up.");
+  }
+  if (me?.staff_id && assignee === me.staff_id) return;
+  if (!mockIsAdmin() && !mockIsCoordinator()) throw new ApiError(403, "You can only assign follow-ups to yourself. A care coordinator or administrator can assign them to other people.");
+  const s = (await load("staff")).find((x) => x.id === assignee);
+  if (!s) throw new ApiError(400, "Unknown staff member.");
+  if (!mockIsAdmin() && mockAccountRole(s) !== "Nurse") throw new ApiError(403, "Care Coordinators can assign follow-ups to nurses or to themselves.");
+}
 
 function cohortSummary(rows) {
   const tiers = { High: 0, Medium: 0, Low: 0 };
@@ -289,11 +311,14 @@ const mock = {
       const [enc, fus] = await Promise.all([load("encounters"), getStore()]);
       const e = enc[String(id)];
       if (!e) throw new ApiError(404, "Encounter not found");
+      const fu = fus.find((f) => f.prediction_id === e.prediction_id);
       return {
         ...clone(e), score_status: "scored", source: "dataset", deleted: null,
-        permissions: { can_create_followup: true, can_assign_others: mockIsAdmin(), can_log_followup: true,
+        permissions: { can_create_followup: true, can_assign_others: mockIsAdmin() || mockIsCoordinator(),
+          can_reassign: !!fu && (mockIsAdmin() || (mockIsCoordinator() && mockIsCreator(fu) && fu.status !== "done")),
+          can_log_followup: !!fu && fu.status !== "done" && (mockIsAdmin() || mockIsAssignee(fu)),
           can_delete_encounter: false, can_delete_patient: false, can_restore: false },
-        followup: clone(fus.find((f) => f.prediction_id === e.prediction_id) || null),
+        followup: clone(fu || null),
       };
     });
   },
@@ -307,13 +332,14 @@ const mock = {
     return mocked(async () => {
       const [fus, enc] = await Promise.all([getStore(), load("encounters")]);
       if (fus.some((f) => f.prediction_id === prediction_id)) throw new ApiError(409, "A follow-up already exists for this discharge.");
-      // Same ownership rule as the API: only an administrator assigns to other people.
+      // Same assignment rules as the API (see mockCheckAssignee).
       const me = mockAccount();
-      if (!mockIsAdmin()) {
-        if (!me?.staff_id) throw new ApiError(403, "Your account is not linked to a Personnel ID, so follow-ups cannot be assigned to you.");
-        if (assigned_to && assigned_to !== me.staff_id) throw new ApiError(403, "You can only assign follow-ups to yourself. Only an administrator can assign them to other people.");
-        assigned_to = me.staff_id;
+      if (!assigned_to && !mockIsAdmin()) {
+        assigned_to = me?.staff_id;
+        if (!assigned_to) throw mockIsCoordinator() ? new ApiError(400, "Choose a nurse to carry out this follow-up.")
+          : new ApiError(403, "Your account is not linked to a Personnel ID, so follow-ups cannot be assigned to you.");
       }
+      await mockCheckAssignee(assigned_to || null);
       const e = enc[String(prediction_id)];
       const created = nowIso();
       const fu = {
@@ -321,8 +347,9 @@ const mock = {
         prediction_id, encounter_id: prediction_id, action_type, assigned_to,
         override_reason: override_reason || null, status: "assigned", created_at: created,
         due_at: addHours(created, DUE_HOURS[e?.tier] || 72),
-        events: [{ event_type: "Created", note: override_reason ? `Changed from suggestion: ${override_reason}` : "", staff_id: assigned_to, at: created }],
+        events: [{ event_type: "Created", note: override_reason ? `Changed from suggestion: ${override_reason}` : "", staff_id: me?.staff_id || null, at: created }],
       };
+      if (me) mockCreatedBy.set(fu.id, me.username);
       fus.push(fu);
       return clone(fu);
     });
@@ -332,32 +359,52 @@ const mock = {
     return mocked(async () => {
       const fu = (await getStore()).find((f) => f.id === id);
       if (!fu) throw new ApiError(404);
-      if (!mockIsAdmin()) {
-        const me = mockAccount();
-        if (!me?.staff_id || fu.assigned_to !== me.staff_id) throw new ApiError(403, "This follow-up is assigned to someone else.");
-        if ("assigned_to" in patch && patch.assigned_to !== fu.assigned_to) throw new ApiError(403, "Only an administrator can reassign a follow-up to someone else.");
+      patch = { ...patch };
+      if ("assigned_to" in patch && patch.assigned_to === fu.assigned_to) delete patch.assigned_to;
+      if (!mockIsAdmin()) {   // field-level rules, as in update_followup() in backend/main.py
+        const assignee = mockIsAssignee(fu), delegator = mockIsCoordinator() && mockIsCreator(fu);
+        if (!assignee && !delegator) throw new ApiError(403, "This follow-up is assigned to someone else.");
+        const allowed = new Set([...(assignee ? ["status", "action_type", "override_reason", "due_at"] : []),
+          ...(delegator ? ["assigned_to", "due_at"] : [])]);
+        const extra = Object.keys(patch).filter((k) => !allowed.has(k));
+        if (extra.includes("assigned_to")) throw new ApiError(403, "Only the care coordinator who created this follow-up, or an administrator, can reassign it.");
+        if (extra.length) throw new ApiError(403, "Only the person this follow-up is assigned to can update its status or outcome.");
+        if (fu.status === "done" && Object.entries(patch).some(([k, v]) => k !== "status" || v !== "done"))
+          throw new ApiError(409, "This follow-up is closed. Ask an administrator if it needs to be reopened.");
       }
+      if ("assigned_to" in patch) await mockCheckAssignee(patch.assigned_to || null);
       Object.assign(fu, patch);
       return clone(fu);
     });
   },
 
-  async addEvent(id, { event_type, note, staff_id }) {
+  async addEvent(id, { event_type, note }) {
     return mocked(async () => {
-      if (!OUTCOME_EVENTS.includes(event_type)) throw new ApiError(422);
       const fu = (await getStore()).find((f) => f.id === id);
       if (!fu) throw new ApiError(404);
-      fu.events.unshift({ event_type, note: note || "", staff_id, at: nowIso() });
+      if (mockAccount() && !mockIsAdmin() && !mockIsAssignee(fu)) throw new ApiError(403, "Only the person this follow-up is assigned to can log outcomes.");
+      if (fu.status === "done") throw new ApiError(409, "This follow-up is already closed. Ask an administrator if it needs to be reopened.");
+      if (!OUTCOME_EVENTS.includes(event_type)) throw new ApiError(422);
+      fu.events.unshift({ event_type, note: note || "", staff_id: mockAccount()?.staff_id || null, at: nowIso() });
       fu.status = event_type === "Closed" ? "done" : "in_progress";
       return clone(fu);
     });
   },
 
-  async followups({ assigned_to, status } = {}) {
+  async followups({ assigned_to, status, scope } = {}) {
     return mocked(async () => {
       const [fus, enc] = await Promise.all([getStore(), load("encounters")]);
+      const me = mockAccount();
+      // Same scopes as GET /api/followups (no demo sign-in = everything, for the contract test).
+      const visible = (f) => {
+        if (!me || mockIsAdmin()) return true;
+        if (!mockIsCoordinator()) return mockIsAssignee(f);
+        if (scope === "mine") return mockIsAssignee(f);
+        if (scope === "delegated") return mockIsCreator(f) && !mockIsAssignee(f);
+        return mockIsAssignee(f) || mockIsCreator(f);
+      };
       return fus
-        .filter((f) => (!assigned_to || f.assigned_to === assigned_to) && (!status || f.status === status))
+        .filter((f) => visible(f) && (!assigned_to || f.assigned_to === assigned_to) && (!status || f.status === status))
         .map((f) => {
           const e = enc[String(f.encounter_id)] || {};
           return { ...clone(f), last_event: followupStatusLabel(f), patient: { age_band: e.age_band, sex: e.sex, tier: e.tier, probability: e.probability, diag_group: e.diagnoses?.[0]?.group, discharge_date: e.discharge_date } };
@@ -459,12 +506,15 @@ const mock = {
   deleteEncounter: () => mocked(() => { throw new ApiError(501); }),
   deletePatient: () => mocked(() => { throw new ApiError(501); }),
   // Demo mode only (no backend, sample data): any password is accepted. "admin" and "analyst"
-  // give those roles; anything else signs in as that Personnel ID with the coordinator role.
-  login: ({ personnel_id, username, password } = {}) => mocked(() => {
+  // give those roles; demo staff IDs s01-s05 get the access role their job title maps to
+  // (see mockAccountRole: s01/s02 Care Coordinator, s03-s05 Nurse); anything else is a Care Coordinator (s01).
+  login: ({ personnel_id, username, password } = {}) => mocked(async () => {
     const id = String(personnel_id || username || "").trim().toLowerCase();
     if (!id || !password) throw new ApiError(401, "Enter your Personnel ID and password.");
-    const role = id === "admin" ? "Administrator" : id === "analyst" ? "Quality Improvement Analyst" : "Care Coordinator";
-    const staffId = /^s0[1-5]$/.test(id) ? id : (role === "Care Coordinator" ? "s01" : null);
+    const demo = /^s0[1-5]$/.test(id) ? (await load("staff")).find((s) => s.id === id) : null;
+    const role = id === "admin" ? "Administrator" : id === "analyst" ? "Quality Improvement Analyst"
+      : demo ? mockAccountRole(demo) : "Care Coordinator";
+    const staffId = demo ? id : (role === "Care Coordinator" ? "s01" : null);
     return { token: "demo-token", account: { account_id: 0, staff_id: staffId, personnel_id: staffId || id, username: id,
       full_name: `Demo ${role}`, role, status: "active", is_verified: true } };
   }),
@@ -479,6 +529,11 @@ const mock = {
   factors: () => mocked(() => load("factors")),
   modelInfo: () => mocked(() => load("model-info")),
   staff: () => mocked(() => load("staff")),
+  followupAssignees: () => mocked(async () => {
+    const me = mockAccount()?.staff_id || null;
+    return (await load("staff")).filter((s) => s.id === me || (mockIsAdmin() ? !!s.role : mockIsCoordinator() && mockAccountRole(s) === "Nurse"))
+      .map((s) => ({ id: s.id, name: s.name, role: s.role, account_role: mockAccountRole(s), self: s.id === me }));
+  }),
 
   // Mock-only helper: option lists for the cohort explorer
   async cohortOptions() {
