@@ -1,6 +1,6 @@
 // Switch to the live API by setting USE_MOCKS = false and pointing API_BASE at it.
 export const USE_MOCKS = false;   // true = sample data in /mock, no backend needed
-export const API_BASE = "http://127.0.0.1:8000";
+export const API_BASE = "";
 
 // Mock mode only
 export const MOCK_BASE = "mock/";

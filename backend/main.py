@@ -898,4 +898,15 @@ def factors(_acct=Depends(require_analyst)):
                             if engine.dialect.name == "mysql" else
                             "SELECT feature, importance FROM feature_importance ORDER BY rank")}
 
+# Serve frontend
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+app.mount(
+    "/",
+    StaticFiles(directory=str(FRONTEND_DIR), html=True),
+    name="frontend"
+)
 
