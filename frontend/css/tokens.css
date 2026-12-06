@@ -1,0 +1,59 @@
+/* Vita Hospitals · Care Bridge design tokens.
+   Palette taken from the Care Bridge logo (deep green mark, ocean-blue wordmark, teal rule)
+   and the Vita Hospitals building signage. Variable NAMES are unchanged so every page and
+   chart picks the palette up without code changes; "navy-*" now holds the deep brand teal. */
+:root {
+  /* Brand */
+  --navy-900: #0D4744;    /* deep brand teal-green: headings, primary buttons, key numbers */
+  --navy-700: #12605B;    /* hover / secondary brand ink */
+  --teal-600: #0E7F77;    /* action teal: active states, rules, sliders (AA with white text) */
+  --teal-400: #2BA597;    /* decorative strokes only, never text */
+  --teal-100: #E2F3EF;    /* mint tint: bands, info badges */
+  --aqua-50:  #F1F8F7;    /* soft aqua: table headers, hover rows */
+  --green-500: #5DBB7A;
+  --green-700: #2F7A47;   /* text-safe green for "done" labels */
+  --blue-600: #0B6584;    /* links, 3rd chart series (logo wordmark blue) */
+  --brand-blue: #0F4C6E;  /* "Care Bridge" wordmark */
+  --accent: #D8672F;      /* warm accent, used sparingly and never for meaning */
+
+  /* Text and surfaces */
+  --ink-900: #16282A;
+  --ink-600: #4A5D60;
+  --ink-400: #74888A;
+  --line: #D6E5E2;
+  --line-soft: #E6EFED;
+  --line-strong: #B9D0CC;
+  --surface: #FFFFFF;
+  --canvas: #F3F8F7;
+
+  /* Risk tiers: always paired with the word (unchanged: clinical meaning) */
+  --tier-high: #B23A3A;  --tier-high-bg: #FBEAEA;
+  --tier-med:  #B7791F;  --tier-med-bg:  #FDF3E2;
+  --tier-low:  #5F6B73;  --tier-low-bg:  #EEF2F4;
+  --tier-med-text: #8A5A12; /* AA on --tier-med-bg */
+
+  /* Chart series */
+  --series-1: var(--navy-900);
+  --series-2: var(--teal-600);
+  --series-3: var(--blue-600);
+  --series-muted: #A6D2CB;
+
+  /* Type */
+  --font-head: "Fraunces", "Georgia", serif;
+  --font-ui: "Inter", "Segoe UI", Roboto, Arial, sans-serif;
+  --fs-28: 28px; --fs-22: 22px; --fs-18: 18px; --fs-15: 15px; --fs-14: 14px; --fs-13: 13px;
+
+  /* Space (8px grid) */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 24px; --s-6: 32px; --s-7: 40px; --s-8: 48px; --s-9: 64px;
+
+  /* Shape */
+  --radius: 6px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+  --shadow-float: 0 12px 32px rgba(13, 71, 68, 0.14);
+  --focus: 0 0 0 2px var(--surface), 0 0 0 4px var(--teal-600);
+
+  --content-max: 1280px;
+  --header-h: 80px;
+  --row-h: 44px;
+}
